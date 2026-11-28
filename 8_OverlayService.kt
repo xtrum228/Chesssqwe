@@ -1,0 +1,580 @@
+package com.chessoverlay
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import kotlin.math.abs
+
+/** Рамка, сетка и подсветка лучшего хода поверх доски. Рисуется в координатах экрана. */
+class BoardView(context: Context) : View(context) {
+
+    var board: BoardRect? = null
+    var hintFrom = -1   // клетка на экране (row*8+col) или -1
+    var hintTo = -1
+
+    private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0, 230, 118)
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+    }
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(110, 0, 230, 118)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+    }
+    private val fromPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 193, 7)
+        style = Paint.Style.STROKE
+    }
+    private val toPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 82, 82)
+        style = Paint.Style.STROKE
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val b = board ?: return
+        val loc = IntArray(2)
+        getLocationOnScreen(loc)
+        canvas.save()
+        canvas.translate(-loc[0].toFloat(), -loc[1].toFloat())
+
+        val x = b.x.toFloat()
+        val y = b.y.toFloat()
+        val s = b.size.toFloat()
+        canvas.drawRect(x, y, x + s, y + s, framePaint)
+        for (i in 1..7) {
+            val d = s * i / 8f
+            canvas.drawLine(x + d, y, x + d, y + s, gridPaint)
+            canvas.drawLine(x, y + d, x + s, y + d, gridPaint)
+        }
+        if (hintFrom >= 0) drawCellBorder(canvas, b, hintFrom, fromPaint)
+        if (hintTo >= 0) drawCellBorder(canvas, b, hintTo, toPaint)
+        canvas.restore()
+    }
+
+    // Рамка идёт по самому краю клетки, чтобы не попадать в область, которую мы анализируем.
+    private fun drawCellBorder(c: Canvas, b: BoardRect, cell: Int, paint: Paint) {
+        val cs = b.size / 8f
+        val sw = cs * 0.08f
+        paint.strokeWidth = sw
+        val left = b.x + (cell and 7) * cs
+        val top = b.y + (cell shr 3) * cs
+        val inset = cs * 0.01f + sw / 2f
+        c.drawRect(left + inset, top + inset, left + cs - inset, top + cs - inset, paint)
+    }
+}
+
+class OverlayService : Service() {
+
+    companion object {
+        private const val CHANNEL = "chess_helper"
+        private const val NOTIF_ID = 1
+    }
+
+    private lateinit var wm: WindowManager
+    private val main = Handler(Looper.getMainLooper())
+    private var scanThread: HandlerThread? = null
+    private var scanHandler: Handler? = null
+    private val engineExec: ExecutorService = Executors.newSingleThreadExecutor()
+    private var engine: Engine? = null
+
+    private var projection: MediaProjection? = null
+    private var projCallback: MediaProjection.Callback? = null
+    private var reader: ImageReader? = null
+    private var display: VirtualDisplay? = null
+    private var capW = 0
+    private var capH = 0
+
+    private var boardView: BoardView? = null
+    private var panel: LinearLayout? = null
+    private var statusText: TextView? = null
+    private var hintText: TextView? = null
+    private var sideButton: TextView? = null
+
+    // состояние сканирования (трогаем только из потока сканирования)
+    private var locked: BoardRect? = null
+    private var scanCount = 0
+    private var detectMisses = 0
+    private var everLocked = false
+    private var lastSamples: Array<IntArray>? = null
+    private val tracker = BoardTracker()
+
+    @Volatile
+    private var userIsWhite = false
+
+    @Volatile
+    private var running = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (running) return START_NOT_STICKY
+
+        val code = intent?.getIntExtra("code", 0) ?: 0
+        val data = intent?.getParcelableExtra<Intent>("data")
+        if (code == 0 || data == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val proj = mpm.getMediaProjection(code, data)
+        if (proj == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        projection = proj
+        val cb = object : MediaProjection.Callback() {
+            override fun onStop() {
+                main.post { stopSelf() }
+            }
+        }
+        projCallback = cb
+        proj.registerCallback(cb, main)
+
+        tracker.whiteBottom = userIsWhite
+        running = true
+        val t = HandlerThread("board-scan")
+        t.start()
+        scanThread = t
+        scanHandler = Handler(t.looper)
+
+        addOverlays()
+        setupCapture()
+        scanHandler?.postDelayed(scanLoop, 700)
+        return START_NOT_STICKY
+    }
+
+    // ---------- уведомление ----------
+
+    private fun buildNotification(): Notification {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, "Помощник", NotificationManager.IMPORTANCE_LOW)
+        )
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle("Шахматный помощник работает")
+            .setContentText("Слежу за партией и считаю лучшие ходы")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setOngoing(true)
+            .build()
+    }
+
+    // ---------- окна поверх экрана ----------
+
+    private fun smallButton(text: String, density: Float): TextView {
+        val tv = TextView(this)
+        tv.text = text
+        tv.setTextColor(Color.WHITE)
+        tv.textSize = 13f
+        val bg = GradientDrawable()
+        bg.setColor(Color.rgb(60, 60, 60))
+        bg.cornerRadius = 12 * density
+        tv.background = bg
+        val p = (8 * density).toInt()
+        tv.setPadding(p, p / 2, p, p / 2)
+        return tv
+    }
+
+    private fun addOverlays() {
+        val flagsFull = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+
+        val bv = BoardView(this)
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            flagsFull,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        wm.addView(bv, lp)
+        boardView = bv
+
+        val density = resources.displayMetrics.density
+        val pad = (10 * density).toInt()
+
+        val p = LinearLayout(this)
+        p.orientation = LinearLayout.VERTICAL
+        val bg = GradientDrawable()
+        bg.setColor(Color.argb(225, 25, 25, 25))
+        bg.cornerRadius = 20 * density
+        p.background = bg
+        p.setPadding(pad, pad / 2, pad, pad / 2)
+
+        // строка 1: статус и крестик
+        val row1 = LinearLayout(this)
+        row1.orientation = LinearLayout.HORIZONTAL
+        row1.gravity = Gravity.CENTER_VERTICAL
+        val st = TextView(this)
+        st.text = "Ищу доску…"
+        st.setTextColor(Color.WHITE)
+        st.textSize = 14f
+        st.setPadding(pad / 2, pad / 2, pad, pad / 2)
+        val close = TextView(this)
+        close.text = "✕"
+        close.setTextColor(Color.rgb(255, 107, 107))
+        close.textSize = 20f
+        close.setPadding(pad, pad / 2, pad / 2, pad / 2)
+        close.setOnClickListener { stopSelf() }
+        row1.addView(st)
+        row1.addView(close)
+
+        // строка 2: лучший ход
+        val hint = TextView(this)
+        hint.setTextColor(Color.rgb(255, 213, 79))
+        hint.textSize = 18f
+        hint.setPadding(pad / 2, 0, pad / 2, pad / 2)
+        hint.visibility = View.GONE
+
+        // строка 3: кнопки
+        val row3 = LinearLayout(this)
+        row3.orientation = LinearLayout.HORIZONTAL
+        row3.gravity = Gravity.CENTER_VERTICAL
+        val side = smallButton("Я: чёрные ⚫", density)
+        val reset = smallButton("⟲ заново", density)
+        val gap = (8 * density).toInt()
+        val rlp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        rlp.leftMargin = gap
+        row3.addView(side)
+        row3.addView(reset, rlp)
+
+        side.setOnClickListener {
+            userIsWhite = !userIsWhite
+            side.text = if (userIsWhite) "Я: белые ⚪" else "Я: чёрные ⚫"
+            clearHintUi()
+            statusText?.text = "Жду начальную позицию…"
+            val white = userIsWhite
+            scanHandler?.post {
+                tracker.whiteBottom = white
+                tracker.reset()
+            }
+        }
+        reset.setOnClickListener {
+            clearHintUi()
+            statusText?.text = "Жду начальную позицию…"
+            scanHandler?.post { tracker.reset() }
+        }
+
+        p.addView(row1)
+        p.addView(hint)
+        p.addView(row3)
+
+        val plp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        )
+        plp.gravity = Gravity.TOP or Gravity.START
+        plp.x = (16 * density).toInt()
+        plp.y = (90 * density).toInt()
+
+        var startX = 0
+        var startY = 0
+        var touchX = 0f
+        var touchY = 0f
+        st.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = plp.x
+                    startY = plp.y
+                    touchX = e.rawX
+                    touchY = e.rawY
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    plp.x = startX + (e.rawX - touchX).toInt()
+                    plp.y = startY + (e.rawY - touchY).toInt()
+                    wm.updateViewLayout(p, plp)
+                }
+            }
+            true
+        }
+
+        wm.addView(p, plp)
+        panel = p
+        statusText = st
+        hintText = hint
+        sideButton = side
+    }
+
+    private fun clearHintUi() {
+        boardView?.hintFrom = -1
+        boardView?.hintTo = -1
+        boardView?.invalidate()
+        hintText?.visibility = View.GONE
+    }
+
+    private fun showHint(res: SearchResult, whiteBottom: Boolean) {
+        val from = res.move and 63
+        val to = (res.move shr 6) and 63
+        boardView?.hintFrom = Geo.cellOfSquare(from, whiteBottom)
+        boardView?.hintTo = Geo.cellOfSquare(to, whiteBottom)
+        boardView?.invalidate()
+        val ev = if (abs(res.score) > MATE - 100) {
+            if (res.score > 0) "мат врагу" else "мат нам"
+        } else {
+            String.format(Locale.US, "%+.1f", res.score / 100.0)
+        }
+        hintText?.text = "Ход: " + Chess.squareName(from) + " → " + Chess.squareName(to) + "  (" + ev + ")"
+        hintText?.visibility = View.VISIBLE
+        statusText?.text = "Твой ход"
+    }
+
+    // ---------- захват экрана ----------
+
+    private fun screenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.maximumWindowMetrics.bounds
+            Pair(b.width(), b.height())
+        } else {
+            val dm = DisplayMetrics()
+            wm.defaultDisplay.getRealMetrics(dm)
+            Pair(dm.widthPixels, dm.heightPixels)
+        }
+    }
+
+    private fun setupCapture() {
+        val (w, h) = screenSize()
+        if (display != null && w == capW && h == capH) return
+        capW = w
+        capH = h
+        val dpi = resources.displayMetrics.densityDpi
+
+        val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        val d = display
+        if (d == null) {
+            display = projection?.createVirtualDisplay(
+                "chess-capture", w, h, dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                newReader.surface, null, null
+            )
+        } else {
+            d.resize(w, h, dpi)
+            d.surface = newReader.surface
+        }
+        reader?.close()
+        reader = newReader
+    }
+
+    private fun grabBitmap(): Bitmap? {
+        val r = reader ?: return null
+        val img = r.acquireLatestImage() ?: return null
+        try {
+            val plane = img.planes[0]
+            val padded = Bitmap.createBitmap(
+                plane.rowStride / plane.pixelStride, img.height, Bitmap.Config.ARGB_8888
+            )
+            padded.copyPixelsFromBuffer(plane.buffer)
+            if (padded.width == img.width) return padded
+            val cropped = Bitmap.createBitmap(padded, 0, 0, img.width, img.height)
+            padded.recycle()
+            return cropped
+        } finally {
+            img.close()
+        }
+    }
+
+    // ---------- цикл сканирования ----------
+
+    private val scanLoop = object : Runnable {
+        override fun run() {
+            if (!running) return
+            try {
+                step()
+            } catch (e: Exception) {
+                // пропускаем кадр
+            }
+            scanHandler?.postDelayed(this, 450)
+        }
+    }
+
+    private fun setLocked(r: BoardRect?) {
+        locked = r
+        main.post {
+            boardView?.board = r
+            if (r == null) {
+                hintText?.visibility = View.GONE
+                boardView?.hintFrom = -1
+                boardView?.hintTo = -1
+                statusText?.text = "Ищу доску…"
+            }
+            boardView?.invalidate()
+        }
+    }
+
+    private fun step() {
+        setupCapture()
+        val bmp = grabBitmap()
+        scanCount++
+        try {
+            if (bmp != null && (locked == null || scanCount % 10 == 0)) {
+                val found = BoardDetector.detect(bmp)
+                if (found == null) {
+                    if (locked != null) {
+                        detectMisses++
+                        if (detectMisses >= 3) {
+                            detectMisses = 0
+                            setLocked(null)
+                        }
+                    }
+                } else {
+                    detectMisses = 0
+                    val old = locked
+                    if (old == null ||
+                        abs(old.x - found.x) > 6 ||
+                        abs(old.y - found.y) > 6 ||
+                        abs(old.size - found.size) > 6
+                    ) {
+                        setLocked(found)
+                        tracker.onGeometryChange()
+                        lastSamples = null
+                        if (!everLocked) {
+                            everLocked = true
+                            tracker.whiteBottom = userIsWhite
+                            tracker.reset()
+                        }
+                        main.post { statusText?.text = "Доска найдена ✓" }
+                    }
+                }
+            }
+
+            val rect = locked ?: return
+            val samples = if (bmp != null) Sampler.sample(bmp, rect) else lastSamples
+            if (samples == null) return
+            lastSamples = samples
+
+            when (tracker.update(samples)) {
+                TrackResult.CALIB_OK -> {
+                    main.post { statusText?.text = "Позиция ок ✓" }
+                    requestHint()
+                }
+                TrackResult.CALIB_BAD -> {
+                    main.post { statusText?.text = "Нужна начальная позиция (⟲)" }
+                    requestHint()
+                }
+                TrackResult.MOVE -> {
+                    main.post { clearHintUi() }
+                    requestHint()
+                }
+                TrackResult.UNCLEAR -> {
+                    main.post { statusText?.text = "Не понял ход. Сбился? Жми ⟲" }
+                }
+                else -> {
+                }
+            }
+        } finally {
+            bmp?.recycle()
+        }
+    }
+
+    // ---------- подсказки ----------
+
+    /** Вызывается из потока сканирования. Если сейчас наш ход, запускает расчёт лучшего хода. */
+    private fun requestHint() {
+        val myColor = if (userIsWhite) 1 else -1
+        if (tracker.pos.side != myColor) {
+            main.post {
+                clearHintUi()
+                statusText?.text = "Ход соперника…"
+            }
+            return
+        }
+        val snap = tracker.pos.copy()
+        val id = tracker.moveId
+        val wb = tracker.whiteBottom
+        engine?.cancelled = true
+        val e = Engine()
+        engine = e
+        main.post { statusText?.text = "Думаю…" }
+        engineExec.execute {
+            val res = e.bestMove(snap, 1500)
+            if (!e.cancelled) {
+                main.post {
+                    if (running && tracker.moveId == id) {
+                        if (res != null) {
+                            showHint(res, wb)
+                        } else {
+                            statusText?.text = "Ходов нет (мат или пат)"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        running = false
+        engine?.cancelled = true
+        engineExec.shutdownNow()
+        scanHandler?.removeCallbacksAndMessages(null)
+        scanThread?.quitSafely()
+        try {
+            scanThread?.join(700)
+        } catch (e: Exception) {
+        }
+        try {
+            boardView?.let { wm.removeView(it) }
+        } catch (e: Exception) {
+        }
+        try {
+            panel?.let { wm.removeView(it) }
+        } catch (e: Exception) {
+        }
+        projCallback?.let { projection?.unregisterCallback(it) }
+        display?.release()
+        reader?.close()
+        projection?.stop()
+        super.onDestroy()
+    }
+}
