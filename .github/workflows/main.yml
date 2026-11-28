@@ -1,0 +1,45 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Разложить файлы по папкам
+        run: |
+          place() { if [ -f "$1" ]; then mkdir -p "$(dirname "$2")"; mv -f "$1" "$2"; fi; }
+          J=app/src/main/java/com/chessoverlay
+          place 2_settings.gradle.kts settings.gradle.kts
+          place 3_build.gradle.kts build.gradle.kts
+          place 4_gradle.properties gradle.properties
+          place 5_app_build.gradle.kts app/build.gradle.kts
+          place 6_AndroidManifest.xml app/src/main/AndroidManifest.xml
+          place 7_MainActivity.kt $J/MainActivity.kt
+          place 8_OverlayService.kt $J/OverlayService.kt
+          place 9_BoardDetector.kt $J/BoardDetector.kt
+          place 10_Chess.kt $J/Chess.kt
+          place 11_Tracker.kt $J/Tracker.kt
+          place 12_icon.b64 app/icon.b64
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chess-helper-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
