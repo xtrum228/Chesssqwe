@@ -27,6 +27,13 @@ jobs:
           place 11_Tracker.kt $J/Tracker.kt
           place 13_Uci.kt $J/Uci.kt
           place 12_icon.b64 app/icon.b64
+          # любые оставшиеся в корне Kotlin-файлы кладём в папку с кодом
+          mkdir -p $J
+          for f in *.kt; do
+            if [ -f "$f" ]; then mv -f "$f" "$J/"; fi
+          done
+          echo "--- файлы с кодом:"
+          ls -la $J
 
       - name: Собрать Stockfish (если не выйдет, будет встроенный движок)
         continue-on-error: true
