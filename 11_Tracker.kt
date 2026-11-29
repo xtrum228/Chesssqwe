@@ -131,7 +131,10 @@ object Recog {
     private fun indexOfCode(code: Int): Int = if (code > 0) code - 1 else 5 - code
 
     /** Код фигуры в клетке (1..6 белые, -1..-6 чёрные) или 0, если клетка пустая. */
-    fun classify(v: FloatArray, t: Array<FloatArray>): Int {
+    fun classify(v: FloatArray, t: Array<FloatArray>): Int = classifyWithDist(v, t, null)
+
+    /** То же, но ещё кладёт в dist[0] расстояние до найденного шаблона (чем меньше, тем увереннее). */
+    fun classifyWithDist(v: FloatArray, t: Array<FloatArray>, dist: FloatArray?): Int {
         var neg = 0
         var sq = 0f
         for (x in v) {
@@ -154,7 +157,9 @@ object Recog {
                 bestIdx = i
             }
         }
-        return if (bestIdx < 0) 0 else CODES[bestIdx]
+        if (bestIdx < 0) return 0
+        if (dist != null) dist[0] = bestD
+        return CODES[bestIdx]
     }
 
     /** Учит шаблоны по начальной позиции на экране. */
@@ -235,7 +240,72 @@ class BoardTracker {
     @Volatile
     var moveId = 0
 
+    private val library = ArrayList<Array<FloatArray>>()
     private var templates: Array<FloatArray> = Recog.defaultTemplates()
+
+    /** Вызывается, когда выучены новые шаблоны фигур (чтобы приложение их сохранило). */
+    var onLearned: (() -> Unit)? = null
+
+    init {
+        library.add(templates)
+    }
+
+    /** Все известные наборы фигур одним текстом (для сохранения). */
+    fun exportLibrary(): String {
+        val sb = StringBuilder()
+        for (set in library) {
+            for (t in set) {
+                for (x in t) {
+                    sb.append('a' + (Math.round(x * 10f) + 10).coerceIn(0, 20))
+                }
+                sb.append('\n')
+            }
+        }
+        return sb.toString()
+    }
+
+    fun importLibrary(text: String) {
+        val lines = text.split('\n').filter { it.length == Recog.INNER }
+        if (lines.size < 12) return
+        val sets = ArrayList<Array<FloatArray>>()
+        var i = 0
+        while (i + 12 <= lines.size) {
+            val base = i
+            val set = Array(12) { j ->
+                val s = lines[base + j]
+                FloatArray(Recog.INNER) { k -> (s[k] - 'a' - 10) / 10f }
+            }
+            sets.add(set)
+            i += 12
+        }
+        if (sets.isEmpty()) return
+        library.clear()
+        library.addAll(sets)
+        templates = library[0]
+    }
+
+    private fun setDist(a: Array<FloatArray>, b: Array<FloatArray>): Float {
+        var s = 0f
+        for (i in 0 until 12) {
+            for (k in 0 until Recog.INNER) {
+                val d = a[i][k] - b[i][k]
+                s += d * d
+            }
+        }
+        return s / (12f * Recog.INNER)
+    }
+
+    private fun addSet(set: Array<FloatArray>) {
+        for (i in library.indices) {
+            if (setDist(set, library[i]) < 0.03f) {
+                library[i] = set
+                return
+            }
+        }
+        library.add(set)
+        if (library.size > 6) library.removeAt(0)
+    }
+
     private var prev: Array<IntArray>? = null
     private var stable = 0
     private var calibrated = false
@@ -269,30 +339,64 @@ class BoardTracker {
 
     /** Похоже ли, что на экране начальная позиция (заняты ряды 1, 2, 7, 8, остальное пусто). */
     private fun looksLikeStart(vecs: Array<FloatArray>): Boolean {
-        var match = 0
+        val occ = ArrayList<Int>()
+        val emp = ArrayList<Int>()
         for (cell in 0 until 64) {
             val rank = Geo.squareOfCell(cell, whiteBottom) shr 3
-            val expected = rank <= 1 || rank >= 6
-            val occupied = Recog.filled(vecs[cell]) >= 25
-            if (occupied == expected) match++
+            val n = Recog.filled(vecs[cell])
+            if (rank <= 1 || rank >= 6) occ.add(n) else emp.add(n)
         }
-        return match >= 62
+        occ.sort()
+        emp.sort()
+        val lowOcc = occ[3]
+        val highEmp = emp[emp.size - 4]
+        return lowOcc >= 20 && lowOcc > 2 * highEmp + 4
     }
 
     private fun startFromScreen(vecs: Array<FloatArray>): TrackResult {
-        templates = Recog.learn(vecs, whiteBottom)
+        val learned = Recog.learn(vecs, whiteBottom)
+        addSet(learned)
+        templates = learned
         pos = Position.start()
         calibrated = true
         unclear = 0
         moveId++
+        onLearned?.invoke()
         return TrackResult.CALIB_OK
     }
 
     private fun calibrate(vecs: Array<FloatArray>): TrackResult {
         if (looksLikeStart(vecs)) return startFromScreen(vecs)
-        val p = Recog.positionFromObs(observe(vecs), userColor)
-        if (p != null) {
-            pos = p
+        // позиция посреди партии: пробуем все известные наборы фигур, берём тот, что подходит лучше всего
+        var bestFit = Float.MAX_VALUE
+        var bestSet: Array<FloatArray>? = null
+        var bestPos: Position? = null
+        val dist = FloatArray(1)
+        for (set in library) {
+            val obs = IntArray(64)
+            var fitSum = 0f
+            var cnt = 0
+            for (cell in 0 until 64) {
+                val code = Recog.classifyWithDist(vecs[cell], set, dist)
+                obs[Geo.squareOfCell(cell, whiteBottom)] = code
+                if (code != 0) {
+                    fitSum += dist[0]
+                    cnt++
+                }
+            }
+            val p = Recog.positionFromObs(obs, userColor) ?: continue
+            val fit = if (cnt > 0) fitSum / cnt else Float.MAX_VALUE
+            if (fit < bestFit) {
+                bestFit = fit
+                bestSet = set
+                bestPos = p
+            }
+        }
+        val sel = bestSet
+        val found = bestPos
+        if (sel != null && found != null) {
+            templates = sel
+            pos = found
             calibrated = true
             unclear = 0
             moveId++
