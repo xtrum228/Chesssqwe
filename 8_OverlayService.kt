@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -23,6 +24,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -46,6 +49,7 @@ class BoardView(context: Context) : View(context) {
     var board: BoardRect? = null
     var hintFrom = -1   // клетка на экране (row*8+col) или -1
     var hintTo = -1
+    var alts = IntArray(0)   // пары клеток запасных ходов: [откуда1, куда1, откуда2, куда2]
 
     private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(0, 230, 118)
@@ -63,6 +67,14 @@ class BoardView(context: Context) : View(context) {
     }
     private val toPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(255, 82, 82)
+        style = Paint.Style.STROKE
+    }
+    private val alt1Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(64, 196, 255)
+        style = Paint.Style.STROKE
+    }
+    private val alt2Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(186, 104, 200)
         style = Paint.Style.STROKE
     }
 
@@ -84,13 +96,20 @@ class BoardView(context: Context) : View(context) {
         }
         if (hintFrom >= 0) drawCellBorder(canvas, b, hintFrom, fromPaint)
         if (hintTo >= 0) drawCellBorder(canvas, b, hintTo, toPaint)
+        var k = 0
+        while (k + 1 < alts.size) {
+            val p = if (k == 0) alt1Paint else alt2Paint
+            drawCellBorder(canvas, b, alts[k], p, 0.045f)
+            drawCellBorder(canvas, b, alts[k + 1], p, 0.045f)
+            k += 2
+        }
         canvas.restore()
     }
 
     // Рамка идёт по самому краю клетки, чтобы не попадать в область, которую мы анализируем.
-    private fun drawCellBorder(c: Canvas, b: BoardRect, cell: Int, paint: Paint) {
+    private fun drawCellBorder(c: Canvas, b: BoardRect, cell: Int, paint: Paint, k: Float = 0.08f) {
         val cs = b.size / 8f
-        val sw = cs * 0.08f
+        val sw = cs * k
         paint.strokeWidth = sw
         val left = b.x + (cell and 7) * cs
         val top = b.y + (cell shr 3) * cs
@@ -104,6 +123,8 @@ class OverlayService : Service() {
     companion object {
         private const val CHANNEL = "chess_helper"
         private const val NOTIF_ID = 1
+        private val THINK_MS = intArrayOf(300, 600, 1200, 2500)
+        private val ELO_LEVELS = intArrayOf(0, 2200, 1800, 1500)   // 0 = без ограничения силы
     }
 
     private lateinit var wm: WindowManager
@@ -118,6 +139,21 @@ class OverlayService : Service() {
 
     @Volatile
     private var uciFailed = false
+
+    private lateinit var prefs: SharedPreferences
+
+    // настройки (сохраняются)
+    @Volatile
+    private var thinkIdx = 1
+
+    @Volatile
+    private var multi = 1
+
+    @Volatile
+    private var eloIdx = 0
+
+    @Volatile
+    private var vibrateOn = false
 
     private var projection: MediaProjection? = null
     private var projCallback: MediaProjection.Callback? = null
@@ -185,9 +221,14 @@ class OverlayService : Service() {
         projCallback = cb
         proj.registerCallback(cb, main)
 
+        prefs = getSharedPreferences("chess", MODE_PRIVATE)
+        userIsWhite = prefs.getBoolean("white", false)
+        thinkIdx = prefs.getInt("think", 1).coerceIn(0, THINK_MS.size - 1)
+        multi = if (prefs.getInt("multi", 1) >= 3) 3 else 1
+        eloIdx = prefs.getInt("elo", 0).coerceIn(0, ELO_LEVELS.size - 1)
+        vibrateOn = prefs.getBoolean("vib", false)
         tracker.whiteBottom = userIsWhite
         tracker.userColor = if (userIsWhite) 1 else -1
-        val prefs = getSharedPreferences("chess", MODE_PRIVATE)
         val saved = prefs.getString("lib", null)
         if (saved != null) tracker.importLibrary(saved)
         tracker.onLearned = {
@@ -201,6 +242,7 @@ class OverlayService : Service() {
 
         addOverlays()
         setupCapture()
+        engineExec.execute { ensureUci() }   // запускаем Stockfish заранее, чтобы первая подсказка не ждала
         scanHandler?.postDelayed(scanLoop, 700)
         return START_NOT_STICKY
     }
@@ -266,7 +308,18 @@ class OverlayService : Service() {
         p.background = bg
         p.setPadding(pad, pad / 2, pad, pad / 2)
 
-        // строка 1: статус и крестик
+        val gap = (8 * density).toInt()
+
+        fun gapParams(): LinearLayout.LayoutParams {
+            val l = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            l.leftMargin = gap
+            return l
+        }
+
+        // строка 1: статус, шестерёнка, крестик
         val row1 = LinearLayout(this)
         row1.orientation = LinearLayout.HORIZONTAL
         row1.gravity = Gravity.CENTER_VERTICAL
@@ -275,6 +328,11 @@ class OverlayService : Service() {
         st.setTextColor(Color.WHITE)
         st.textSize = 14f
         st.setPadding(pad / 2, pad / 2, pad, pad / 2)
+        val gear = TextView(this)
+        gear.text = "⚙"
+        gear.setTextColor(Color.WHITE)
+        gear.textSize = 20f
+        gear.setPadding(pad, pad / 2, pad, pad / 2)
         val close = TextView(this)
         close.text = "✕"
         close.setTextColor(Color.rgb(255, 107, 107))
@@ -282,32 +340,72 @@ class OverlayService : Service() {
         close.setPadding(pad, pad / 2, pad / 2, pad / 2)
         close.setOnClickListener { stopSelf() }
         row1.addView(st)
+        row1.addView(gear)
         row1.addView(close)
 
-        // строка 2: лучший ход
+        // строка 2: лучшие ходы
         val hint = TextView(this)
         hint.setTextColor(Color.rgb(255, 213, 79))
-        hint.textSize = 18f
+        hint.textSize = 16f
         hint.setPadding(pad / 2, 0, pad / 2, pad / 2)
         hint.visibility = View.GONE
 
-        // строка 3: кнопки
+        // строка 3: цвет и сброс
         val row3 = LinearLayout(this)
         row3.orientation = LinearLayout.HORIZONTAL
         row3.gravity = Gravity.CENTER_VERTICAL
-        val side = smallButton("Я: чёрные ⚫", density)
+        val side = smallButton(if (userIsWhite) "Я: белые ⚪" else "Я: чёрные ⚫", density)
         val reset = smallButton("⟲ заново", density)
-        val gap = (8 * density).toInt()
-        val rlp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-        rlp.leftMargin = gap
         row3.addView(side)
-        row3.addView(reset, rlp)
+        row3.addView(reset, gapParams())
+
+        // строки настроек (открываются шестерёнкой)
+        val setRow1 = LinearLayout(this)
+        setRow1.orientation = LinearLayout.HORIZONTAL
+        val timeBtn = smallButton(thinkLabel(), density)
+        val topBtn = smallButton(topLabel(), density)
+        setRow1.addView(timeBtn)
+        setRow1.addView(topBtn, gapParams())
+        val setRow2 = LinearLayout(this)
+        setRow2.orientation = LinearLayout.HORIZONTAL
+        val eloBtn = smallButton(eloLabel(), density)
+        val vibBtn = smallButton(vibLabel(), density)
+        setRow2.addView(eloBtn)
+        setRow2.addView(vibBtn, gapParams())
+        setRow1.visibility = View.GONE
+        setRow2.visibility = View.GONE
+
+        gear.setOnClickListener {
+            val show = setRow1.visibility != View.VISIBLE
+            setRow1.visibility = if (show) View.VISIBLE else View.GONE
+            setRow2.visibility = if (show) View.VISIBLE else View.GONE
+        }
+        timeBtn.setOnClickListener {
+            thinkIdx = (thinkIdx + 1) % THINK_MS.size
+            prefs.edit().putInt("think", thinkIdx).apply()
+            timeBtn.text = thinkLabel()
+        }
+        topBtn.setOnClickListener {
+            multi = if (multi == 1) 3 else 1
+            prefs.edit().putInt("multi", multi).apply()
+            topBtn.text = topLabel()
+            scanHandler?.post { requestHint() }
+        }
+        eloBtn.setOnClickListener {
+            eloIdx = (eloIdx + 1) % ELO_LEVELS.size
+            prefs.edit().putInt("elo", eloIdx).apply()
+            eloBtn.text = eloLabel()
+            scanHandler?.post { requestHint() }
+        }
+        vibBtn.setOnClickListener {
+            vibrateOn = !vibrateOn
+            prefs.edit().putBoolean("vib", vibrateOn).apply()
+            vibBtn.text = vibLabel()
+        }
 
         side.setOnClickListener {
             userIsWhite = !userIsWhite
+            prefs.edit().putBoolean("white", userIsWhite).apply()
             side.text = if (userIsWhite) "Я: белые ⚪" else "Я: чёрные ⚫"
             clearHintUi()
             statusText?.text = "Жду начальную позицию…"
@@ -327,6 +425,8 @@ class OverlayService : Service() {
         p.addView(row1)
         p.addView(hint)
         p.addView(row3)
+        p.addView(setRow1)
+        p.addView(setRow2)
 
         val plp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -367,9 +467,42 @@ class OverlayService : Service() {
         sideButton = side
     }
 
+    private fun thinkLabel(): String {
+        return "⏱ " + String.format(Locale.US, "%.1f", THINK_MS[thinkIdx] / 1000.0) + " с"
+    }
+
+    private fun topLabel(): String = "Ходы: " + multi
+
+    private fun eloLabel(): String {
+        return if (ELO_LEVELS[eloIdx] == 0) "Сила: макс" else "Сила: " + ELO_LEVELS[eloIdx]
+    }
+
+    private fun vibLabel(): String = if (vibrateOn) "📳 вкл" else "📳 выкл"
+
+    private fun scoreText(score: Int): String {
+        return if (abs(score) > MATE - 100) {
+            if (score > 0) "мат врагу" else "мат нам"
+        } else {
+            String.format(Locale.US, "%+.1f", score / 100.0)
+        }
+    }
+
+    private fun moveText(m: Int): String {
+        return Chess.squareName(m and 63) + " → " + Chess.squareName((m shr 6) and 63)
+    }
+
+    private fun buzz() {
+        try {
+            val v = getSystemService(VIBRATOR_SERVICE) as Vibrator
+            v.vibrate(VibrationEffect.createOneShot(40, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (e: Exception) {
+        }
+    }
+
     private fun clearHintUi() {
         boardView?.hintFrom = -1
         boardView?.hintTo = -1
+        boardView?.alts = IntArray(0)
         boardView?.invalidate()
         hintText?.visibility = View.GONE
     }
@@ -377,18 +510,31 @@ class OverlayService : Service() {
     private fun showHint(res: SearchResult, whiteBottom: Boolean) {
         val from = res.move and 63
         val to = (res.move shr 6) and 63
-        boardView?.hintFrom = Geo.cellOfSquare(from, whiteBottom)
-        boardView?.hintTo = Geo.cellOfSquare(to, whiteBottom)
-        boardView?.invalidate()
-        val ev = if (abs(res.score) > MATE - 100) {
-            if (res.score > 0) "мат врагу" else "мат нам"
-        } else {
-            String.format(Locale.US, "%+.1f", res.score / 100.0)
+        val bv = boardView
+        bv?.hintFrom = Geo.cellOfSquare(from, whiteBottom)
+        bv?.hintTo = Geo.cellOfSquare(to, whiteBottom)
+        val arr = IntArray(res.alts.size * 2)
+        for (i in res.alts.indices) {
+            val m = res.alts[i].move
+            arr[2 * i] = Geo.cellOfSquare(m and 63, whiteBottom)
+            arr[2 * i + 1] = Geo.cellOfSquare((m shr 6) and 63, whiteBottom)
         }
-        hintText?.text = "Ход: " + Chess.squareName(from) + " → " + Chess.squareName(to) +
-            "  (" + ev + ")" + (if (res.source.isEmpty()) "" else "  " + res.source)
+        bv?.alts = arr
+        bv?.invalidate()
+
+        val sb = StringBuilder()
+        sb.append("Ход: ").append(moveText(res.move)).append("  (").append(scoreText(res.score)).append(")")
+        if (res.source.isNotEmpty()) sb.append("  ").append(res.source)
+        for (i in res.alts.indices) {
+            val a = res.alts[i]
+            sb.append('\n').append(i + 2).append(") ").append(moveText(a.move))
+                .append("  (").append(scoreText(a.score)).append(")")
+        }
+        if (res.depth > 0) sb.append("\nглубина ").append(res.depth)
+        hintText?.text = sb.toString()
         hintText?.visibility = View.VISIBLE
         statusText?.text = "Твой ход"
+        if (vibrateOn) buzz()
     }
 
     // ---------- захват экрана ----------
@@ -585,35 +731,41 @@ class OverlayService : Service() {
         }
     }
 
-    /** Считает ход: сначала Stockfish (если он вошёл в сборку и запустился), иначе встроенный движок. */
-    private fun think(snap: Position, e: Engine): SearchResult? {
-        if (!uciFailed) {
-            var u = uci
-            if (u == null) {
-                val f = java.io.File(applicationInfo.nativeLibraryDir, "libstockfish.so")
-                if (f.exists()) {
-                    val n = UciProc(f.absolutePath)
-                    if (n.start()) {
-                        uci = n
-                        u = n
-                    } else {
-                        n.close()
-                        uciFailed = true
-                    }
+    /** Запускает Stockfish, если он вошёл в сборку. Вызывается из потока расчёта. */
+    private fun ensureUci(): UciProc? {
+        if (uciFailed) return null
+        var u = uci
+        if (u == null) {
+            val f = java.io.File(applicationInfo.nativeLibraryDir, "libstockfish.so")
+            if (f.exists()) {
+                val n = UciProc(f.absolutePath)
+                if (n.start()) {
+                    uci = n
+                    u = n
                 } else {
+                    n.close()
                     uciFailed = true
                 }
-            }
-            if (u != null) {
-                val r = u.bestMove(UciFen.of(snap), 700)
-                if (r != null) return r
-                if (!u.alive()) {
-                    uciFailed = true
-                    uci = null
-                }
+            } else {
+                uciFailed = true
             }
         }
-        return e.bestMove(snap, 1200)
+        return u
+    }
+
+    /** Считает ход: сначала Stockfish, иначе встроенный движок. */
+    private fun think(snap: Position, e: Engine): SearchResult? {
+        val ms = THINK_MS[thinkIdx]
+        val u = ensureUci()
+        if (u != null) {
+            val r = u.bestMove(UciFen.of(snap), ms, multi, ELO_LEVELS[eloIdx])
+            if (r != null) return r
+            if (!u.alive()) {
+                uciFailed = true
+                uci = null
+            }
+        }
+        return e.bestMove(snap, ms + 400L)
     }
 
     override fun onDestroy() {
@@ -739,8 +891,9 @@ class UciProc(private val path: String) {
                 close()
                 return false
             }
-            send("setoption name Threads value 2")
-            send("setoption name Hash value 32")
+            val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+            send("setoption name Threads value " + threads)
+            send("setoption name Hash value 64")
             send("isready")
             if (!waitFor("readyok", 8000)) {
                 close()
@@ -763,57 +916,99 @@ class UciProc(private val path: String) {
         }
     }
 
-    /** Лучший ход. null, если движок не ответил. Ход -1 значит, что ходов нет (мат или пат). */
+    private var lastMulti = -1
+    private var lastElo = -1
+
+    private fun parseMove(s: String): Int {
+        if (s.length < 4) return -1
+        val from = (s[0] - 'a') + (s[1] - '1') * 8
+        val to = (s[2] - 'a') + (s[3] - '1') * 8
+        if (from < 0 || from > 63 || to < 0 || to > 63) return -1
+        var promo = 0
+        if (s.length > 4) {
+            promo = when (s[4]) {
+                'q' -> 5
+                'r' -> 4
+                'b' -> 3
+                'n' -> 2
+                else -> 0
+            }
+        }
+        return Chess.move(from, to, promo)
+    }
+
+    /**
+     * Лучший ход и запасные (если multiPv больше 1). elo больше 0 ограничивает силу игры.
+     * null, если движок не ответил. Ход -1 значит, что ходов нет (мат или пат).
+     */
     @Synchronized
-    fun bestMove(fen: String, ms: Int): SearchResult? {
+    fun bestMove(fen: String, ms: Int, multiPv: Int, elo: Int): SearchResult? {
         if (dead) return null
         try {
             lines.clear()
             searching = true
-            send("position fen $fen")
-            send("go movetime $ms")
-            val deadline = System.currentTimeMillis() + ms + 4000L
-            var score = 0
+            if (multiPv != lastMulti) {
+                send("setoption name MultiPV value " + multiPv)
+                lastMulti = multiPv
+            }
+            if (elo != lastElo) {
+                if (elo > 0) {
+                    send("setoption name UCI_LimitStrength value true")
+                    send("setoption name UCI_Elo value " + elo)
+                } else {
+                    send("setoption name UCI_LimitStrength value false")
+                }
+                lastElo = elo
+            }
+            send("position fen " + fen)
+            send("go movetime " + ms)
+            val pvMove = IntArray(4) { -1 }
+            val pvScore = IntArray(4)
             var depth = 0
+            val deadline = System.currentTimeMillis() + ms + 4000L
             while (true) {
                 val left = deadline - System.currentTimeMillis()
                 if (left <= 0) return null
                 val l = lines.poll(left, TimeUnit.MILLISECONDS) ?: return null
                 val tk = l.split(' ')
-                if (tk.isNotEmpty() && tk[0] == "info") {
+                if (tk.isEmpty()) continue
+                if (tk[0] == "info") {
+                    var mpv = 1
+                    val mi = tk.indexOf("multipv")
+                    if (mi >= 0 && mi + 1 < tk.size) mpv = tk[mi + 1].toIntOrNull() ?: 1
+                    if (mpv < 1 || mpv > 4) continue
                     val di = tk.indexOf("depth")
                     if (di >= 0 && di + 1 < tk.size) depth = tk[di + 1].toIntOrNull() ?: depth
                     val si = tk.indexOf("score")
-                    if (si >= 0 && si + 2 < tk.size) {
+                    val pi = tk.indexOf("pv")
+                    if (si >= 0 && si + 2 < tk.size && pi >= 0 && pi + 1 < tk.size) {
                         val v = tk[si + 2].toIntOrNull()
-                        if (v != null) {
+                        val mv = parseMove(tk[pi + 1])
+                        if (v != null && mv >= 0) {
                             if (tk[si + 1] == "cp") {
-                                score = v
+                                pvScore[mpv - 1] = v
+                                pvMove[mpv - 1] = mv
                             } else if (tk[si + 1] == "mate") {
                                 val m = MATE - 2 * Math.abs(v)
-                                score = if (v > 0) m else -m
+                                pvScore[mpv - 1] = if (v > 0) m else -m
+                                pvMove[mpv - 1] = mv
                             }
                         }
                     }
-                } else if (tk.isNotEmpty() && tk[0] == "bestmove") {
+                } else if (tk[0] == "bestmove") {
                     if (tk.size < 2 || tk[1] == "(none)" || tk[1] == "0000") {
-                        return SearchResult(-1, score, depth, "SF")
+                        return SearchResult(-1, pvScore[0], depth, "SF")
                     }
-                    val s = tk[1]
-                    if (s.length < 4) return null
-                    val from = (s[0] - 'a') + (s[1] - '1') * 8
-                    val to = (s[2] - 'a') + (s[3] - '1') * 8
-                    var promo = 0
-                    if (s.length > 4) {
-                        promo = when (s[4]) {
-                            'q' -> 5
-                            'r' -> 4
-                            'b' -> 3
-                            'n' -> 2
-                            else -> 0
-                        }
+                    val best = parseMove(tk[1])
+                    if (best < 0) return null
+                    val r = SearchResult(best, pvScore[0], depth, "SF")
+                    val alts = ArrayList<SearchResult>()
+                    for (k in 1 until minOf(multiPv, 4)) {
+                        val m = pvMove[k]
+                        if (m >= 0 && m != best) alts.add(SearchResult(m, pvScore[k], depth, "SF"))
                     }
-                    return SearchResult(Chess.move(from, to, promo), score, depth, "SF")
+                    r.alts = alts
+                    return r
                 }
             }
         } catch (e: Exception) {
