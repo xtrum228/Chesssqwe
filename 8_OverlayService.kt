@@ -108,6 +108,12 @@ class OverlayService : Service() {
     private val engineExec: ExecutorService = Executors.newSingleThreadExecutor()
     private var engine: Engine? = null
 
+    @Volatile
+    private var uci: UciEngine? = null
+
+    @Volatile
+    private var uciFailed = false
+
     private var projection: MediaProjection? = null
     private var projCallback: MediaProjection.Callback? = null
     private var reader: ImageReader? = null
@@ -176,6 +182,12 @@ class OverlayService : Service() {
 
         tracker.whiteBottom = userIsWhite
         tracker.userColor = if (userIsWhite) 1 else -1
+        val prefs = getSharedPreferences("chess", MODE_PRIVATE)
+        val saved = prefs.getString("lib", null)
+        if (saved != null) tracker.importLibrary(saved)
+        tracker.onLearned = {
+            prefs.edit().putString("lib", tracker.exportLibrary()).apply()
+        }
         running = true
         val t = HandlerThread("board-scan")
         t.start()
@@ -368,7 +380,8 @@ class OverlayService : Service() {
         } else {
             String.format(Locale.US, "%+.1f", res.score / 100.0)
         }
-        hintText?.text = "Ход: " + Chess.squareName(from) + " → " + Chess.squareName(to) + "  (" + ev + ")"
+        hintText?.text = "Ход: " + Chess.squareName(from) + " → " + Chess.squareName(to) +
+            "  (" + ev + ")" + (if (res.source.isEmpty()) "" else "  " + res.source)
         hintText?.visibility = View.VISIBLE
         statusText?.text = "Твой ход"
     }
@@ -437,7 +450,7 @@ class OverlayService : Service() {
             } catch (e: Exception) {
                 // пропускаем кадр
             }
-            scanHandler?.postDelayed(this, 450)
+            scanHandler?.postDelayed(this, 300)
         }
     }
 
@@ -547,15 +560,16 @@ class OverlayService : Service() {
         val id = tracker.moveId
         val wb = tracker.whiteBottom
         engine?.cancelled = true
+        uci?.stopSearch()
         val e = Engine()
         engine = e
         main.post { statusText?.text = "Думаю…" }
         engineExec.execute {
-            val res = e.bestMove(snap, 1500)
+            val res = think(snap, e)
             if (!e.cancelled) {
                 main.post {
                     if (running && tracker.moveId == id) {
-                        if (res != null) {
+                        if (res != null && res.move >= 0) {
                             showHint(res, wb)
                         } else {
                             statusText?.text = "Ходов нет (мат или пат)"
@@ -566,10 +580,43 @@ class OverlayService : Service() {
         }
     }
 
+    /** Считает ход: сначала Stockfish (если он вошёл в сборку и запустился), иначе встроенный движок. */
+    private fun think(snap: Position, e: Engine): SearchResult? {
+        if (!uciFailed) {
+            var u = uci
+            if (u == null) {
+                val f = java.io.File(applicationInfo.nativeLibraryDir, "libstockfish.so")
+                if (f.exists()) {
+                    val n = UciEngine(f.absolutePath)
+                    if (n.start()) {
+                        uci = n
+                        u = n
+                    } else {
+                        n.close()
+                        uciFailed = true
+                    }
+                } else {
+                    uciFailed = true
+                }
+            }
+            if (u != null) {
+                val r = u.bestMove(Fen.of(snap), 700)
+                if (r != null) return r
+                if (!u.alive()) {
+                    uciFailed = true
+                    uci = null
+                }
+            }
+        }
+        return e.bestMove(snap, 1200)
+    }
+
     override fun onDestroy() {
         running = false
         engine?.cancelled = true
+        uci?.stopSearch()
         engineExec.shutdownNow()
+        uci?.close()
         scanHandler?.removeCallbacksAndMessages(null)
         scanThread?.quitSafely()
         try {
