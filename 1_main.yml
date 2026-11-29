@@ -11,6 +11,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Разложить файлы по папкам
+        run: |
+          place() { if [ -f "$1" ]; then mkdir -p "$(dirname "$2")"; mv -f "$1" "$2"; fi; }
+          J=app/src/main/java/com/chessoverlay
+          place 2_settings.gradle.kts settings.gradle.kts
+          place 3_build.gradle.kts build.gradle.kts
+          place 4_gradle.properties gradle.properties
+          place 5_app_build.gradle.kts app/build.gradle.kts
+          place 6_AndroidManifest.xml app/src/main/AndroidManifest.xml
+          place 7_MainActivity.kt $J/MainActivity.kt
+          place 8_OverlayService.kt $J/OverlayService.kt
+          place 9_BoardDetector.kt $J/BoardDetector.kt
+          place 10_Chess.kt $J/Chess.kt
+          place 11_Tracker.kt $J/Tracker.kt
+          place 13_Uci.kt $J/Uci.kt
+          place 12_icon.b64 app/icon.b64
+
+      - name: Собрать Stockfish (если не выйдет, будет встроенный движок)
+        continue-on-error: true
+        run: |
+          set -e
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$BIN:$PATH"
+          git clone --depth 1 --branch sf_17.1 https://github.com/official-stockfish/Stockfish.git sf \
+            || git clone --depth 1 https://github.com/official-stockfish/Stockfish.git sf
+          cd sf/src
+          make net
+          make -j4 build ARCH=armv8 COMP=ndk
+          "$BIN/llvm-strip" stockfish || true
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          cp stockfish "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libstockfish.so"
+          ls -la "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
