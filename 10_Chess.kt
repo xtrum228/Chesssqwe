@@ -290,7 +290,9 @@ object Chess {
     }
 }
 
-class SearchResult(val move: Int, val score: Int, val depth: Int, val source: String = "")
+class SearchResult(val move: Int, val score: Int, val depth: Int, val source: String = "") {
+    var alts: List<SearchResult> = emptyList()
+}
 
 /** Небольшой шахматный движок: перебор с альфа-бета отсечением, оценка по материалу и положению фигур. */
 class Engine {
