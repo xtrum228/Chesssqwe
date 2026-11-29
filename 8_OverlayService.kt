@@ -175,6 +175,7 @@ class OverlayService : Service() {
         proj.registerCallback(cb, main)
 
         tracker.whiteBottom = userIsWhite
+        tracker.userColor = if (userIsWhite) 1 else -1
         running = true
         val t = HandlerThread("board-scan")
         t.start()
@@ -296,6 +297,7 @@ class OverlayService : Service() {
             val white = userIsWhite
             scanHandler?.post {
                 tracker.whiteBottom = white
+                tracker.userColor = if (white) 1 else -1
                 tracker.reset()
             }
         }
@@ -482,6 +484,7 @@ class OverlayService : Service() {
                         if (!everLocked) {
                             everLocked = true
                             tracker.whiteBottom = userIsWhite
+                            tracker.userColor = if (userIsWhite) 1 else -1
                             tracker.reset()
                         }
                         main.post { statusText?.text = "Доска найдена ✓" }
@@ -496,19 +499,29 @@ class OverlayService : Service() {
 
             when (tracker.update(samples)) {
                 TrackResult.CALIB_OK -> {
-                    main.post { statusText?.text = "Позиция ок ✓" }
+                    main.post { statusText?.text = "Начальная позиция ✓" }
+                    requestHint()
+                }
+                TrackResult.CALIB_MID -> {
+                    main.post { statusText?.text = "Позицию прочитал ✓" }
                     requestHint()
                 }
                 TrackResult.CALIB_BAD -> {
-                    main.post { statusText?.text = "Нужна начальная позиция (⟲)" }
-                    requestHint()
+                    main.post { statusText?.text = "Не узнаю фигуры. Начни новую партию" }
                 }
                 TrackResult.MOVE -> {
                     main.post { clearHintUi() }
                     requestHint()
                 }
+                TrackResult.RESYNC -> {
+                    main.post {
+                        clearHintUi()
+                        statusText?.text = "Позицию перечитал ✓"
+                    }
+                    requestHint()
+                }
                 TrackResult.UNCLEAR -> {
-                    main.post { statusText?.text = "Не понял ход. Сбился? Жми ⟲" }
+                    main.post { statusText?.text = "Не понял позицию…" }
                 }
                 else -> {
                 }
