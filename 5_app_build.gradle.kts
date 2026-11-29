@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,7 +15,7 @@ run {
     var done = false
     if (iconFile.exists()) {
         try {
-            val bytes = java.util.Base64.getMimeDecoder().decode(iconFile.readText().trim())
+            val bytes = Base64.getMimeDecoder().decode(iconFile.readText().trim())
             if (bytes.size > 100) {
                 png.delete()
                 webp.writeBytes(bytes)
@@ -27,7 +29,7 @@ run {
         // запасная пустая иконка, чтобы сборка не падала
         webp.delete()
         png.writeBytes(
-            java.util.Base64.getDecoder().decode(
+            Base64.getDecoder().decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
             )
         )
