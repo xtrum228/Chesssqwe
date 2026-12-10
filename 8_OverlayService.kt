@@ -13,6 +13,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -118,6 +119,135 @@ class BoardView(context: Context) : View(context) {
     }
 }
 
+/** Окно выбора области: двигай квадрат по доске и тяни за угол, потом жми «Готово». */
+class SelectView(
+    context: Context,
+    initial: BoardRect,
+    private val onDone: (BoardRect) -> Unit,
+    private val onCancel: () -> Unit
+) : View(context) {
+
+    private var bx = initial.x.toFloat()
+    private var by = initial.y.toFloat()
+    private var bs = initial.size.toFloat()
+
+    private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 152, 0)
+        style = Paint.Style.STROKE
+        strokeWidth = 6f
+    }
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(120, 255, 152, 0)
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+    }
+    private val fillPaint = Paint().apply { color = Color.argb(35, 255, 152, 0) }
+    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 152, 0) }
+    private val btnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 40, 40, 40) }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 42f
+        textAlign = Paint.Align.CENTER
+        setShadowLayer(6f, 0f, 0f, Color.BLACK)
+    }
+
+    private var mode = 0      // 1 = двигаем квадрат, 2 = тянем за угол
+    private var pressed = 0   // 1 = «Готово», 2 = «Отмена»
+    private var lastX = 0f
+    private var lastY = 0f
+
+    private fun origin(): IntArray {
+        val l = IntArray(2)
+        getLocationOnScreen(l)
+        return l
+    }
+
+    private fun okRect(o: IntArray): RectF {
+        val cx = o[0] + width / 2f
+        val y = o[1] + height - 330f
+        return RectF(cx - 330f, y, cx - 20f, y + 130f)
+    }
+
+    private fun cancelRect(o: IntArray): RectF {
+        val cx = o[0] + width / 2f
+        val y = o[1] + height - 330f
+        return RectF(cx + 20f, y, cx + 330f, y + 130f)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val o = origin()
+        canvas.save()
+        canvas.translate(-o[0].toFloat(), -o[1].toFloat())
+        canvas.drawRect(bx, by, bx + bs, by + bs, fillPaint)
+        canvas.drawRect(bx, by, bx + bs, by + bs, framePaint)
+        for (i in 1..7) {
+            val d = bs * i / 8f
+            canvas.drawLine(bx + d, by, bx + d, by + bs, gridPaint)
+            canvas.drawLine(bx, by + d, bx + bs, by + d, gridPaint)
+        }
+        canvas.drawCircle(bx + bs, by + bs, 38f, handlePaint)
+
+        val ok = okRect(o)
+        val cn = cancelRect(o)
+        canvas.drawRoundRect(ok, 30f, 30f, btnPaint)
+        canvas.drawText("✓ Готово", ok.centerX(), ok.centerY() + 15f, textPaint)
+        canvas.drawRoundRect(cn, 30f, 30f, btnPaint)
+        canvas.drawText("✕ Отмена", cn.centerX(), cn.centerY() + 15f, textPaint)
+        textPaint.textSize = 38f
+        canvas.drawText("Сдвинь квадрат на доску, тяни за угол", o[0] + width / 2f, o[1] + 170f, textPaint)
+        textPaint.textSize = 42f
+        canvas.restore()
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val o = origin()
+        val x = e.rawX
+        val y = e.rawY
+        when (e.action) {
+            MotionEvent.ACTION_DOWN -> {
+                lastX = x
+                lastY = y
+                pressed = 0
+                mode = 0
+                if (okRect(o).contains(x, y)) {
+                    pressed = 1
+                } else if (cancelRect(o).contains(x, y)) {
+                    pressed = 2
+                } else {
+                    val dist = Math.hypot((x - (bx + bs)).toDouble(), (y - (by + bs)).toDouble())
+                    if (dist < 110.0) {
+                        mode = 2
+                    } else if (x >= bx && x <= bx + bs && y >= by && y <= by + bs) {
+                        mode = 1
+                    }
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (mode == 1) {
+                    bx += x - lastX
+                    by += y - lastY
+                } else if (mode == 2) {
+                    val d = ((x - bx) + (y - by)) / 2f
+                    bs = Math.max(200f, d)
+                }
+                lastX = x
+                lastY = y
+                invalidate()
+            }
+            MotionEvent.ACTION_UP -> {
+                if (pressed == 1 && okRect(o).contains(x, y)) {
+                    onDone(BoardRect(bx.toInt(), by.toInt(), bs.toInt()))
+                } else if (pressed == 2 && cancelRect(o).contains(x, y)) {
+                    onCancel()
+                }
+                pressed = 0
+                mode = 0
+            }
+        }
+        return true
+    }
+}
+
 class OverlayService : Service() {
 
     companion object {
@@ -173,6 +303,13 @@ class OverlayService : Service() {
     private var scanCount = 0
     private var detectMisses = 0
     private var everLocked = false
+
+    @Volatile
+    private var manualRect: BoardRect? = null
+
+    @Volatile
+    private var selecting = false
+    private var selectView: SelectView? = null
     private var lastSamples: Array<IntArray>? = null
     private val tracker = BoardTracker()
 
@@ -242,6 +379,10 @@ class OverlayService : Service() {
 
         addOverlays()
         setupCapture()
+        val savedSize = prefs.getInt("ms", 0)
+        if (savedSize > 0 && prefs.getInt("mw", 0) == capW && prefs.getInt("mh", 0) == capH) {
+            manualRect = BoardRect(prefs.getInt("mx", 0), prefs.getInt("my", 0), savedSize)
+        }
         engineExec.execute { ensureUci() }   // запускаем Stockfish заранее, чтобы первая подсказка не ждала
         scanHandler?.postDelayed(scanLoop, 700)
         return START_NOT_STICKY
@@ -372,14 +513,24 @@ class OverlayService : Service() {
         val vibBtn = smallButton(vibLabel(), density)
         setRow2.addView(eloBtn)
         setRow2.addView(vibBtn, gapParams())
+        val setRow3 = LinearLayout(this)
+        setRow3.orientation = LinearLayout.HORIZONTAL
+        val areaBtn = smallButton("▢ Область", density)
+        val autoBtn = smallButton("⟳ Авто", density)
+        setRow3.addView(areaBtn)
+        setRow3.addView(autoBtn, gapParams())
         setRow1.visibility = View.GONE
         setRow2.visibility = View.GONE
+        setRow3.visibility = View.GONE
 
         gear.setOnClickListener {
             val show = setRow1.visibility != View.VISIBLE
             setRow1.visibility = if (show) View.VISIBLE else View.GONE
             setRow2.visibility = if (show) View.VISIBLE else View.GONE
+            setRow3.visibility = if (show) View.VISIBLE else View.GONE
         }
+        areaBtn.setOnClickListener { startSelect() }
+        autoBtn.setOnClickListener { clearManual() }
         timeBtn.setOnClickListener {
             thinkIdx = (thinkIdx + 1) % THINK_MS.size
             prefs.edit().putInt("think", thinkIdx).apply()
@@ -427,6 +578,7 @@ class OverlayService : Service() {
         p.addView(row3)
         p.addView(setRow1)
         p.addView(setRow2)
+        p.addView(setRow3)
 
         val plp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -465,6 +617,63 @@ class OverlayService : Service() {
         statusText = st
         hintText = hint
         sideButton = side
+    }
+
+    /** Открывает окно, где пользователь сам обводит доску. */
+    private fun startSelect() {
+        if (selectView != null) return
+        val (sw, sh) = screenSize()
+        val start = locked ?: manualRect ?: run {
+            val side = (sw * 0.9f).toInt()
+            BoardRect((sw - side) / 2, (sh - side) / 2, side)
+        }
+        val sv = SelectView(this, start, { r -> finishSelect(r) }, { finishSelect(null) })
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        wm.addView(sv, lp)
+        selectView = sv
+        selecting = true
+        statusText?.text = "Выбери область доски"
+    }
+
+    private fun finishSelect(r: BoardRect?) {
+        selectView?.let {
+            try {
+                wm.removeView(it)
+            } catch (e: Exception) {
+            }
+        }
+        selectView = null
+        selecting = false
+        if (r != null) {
+            manualRect = r
+            prefs.edit()
+                .putInt("mx", r.x).putInt("my", r.y).putInt("ms", r.size)
+                .putInt("mw", capW).putInt("mh", capH)
+                .apply()
+            statusText?.text = "Область задана ✓"
+            scanHandler?.post { tracker.reset() }
+        }
+    }
+
+    /** Возвращает автоматический поиск доски. */
+    private fun clearManual() {
+        manualRect = null
+        prefs.edit().remove("mx").remove("my").remove("ms").remove("mw").remove("mh").apply()
+        statusText?.text = "Ищу доску…"
+        scanHandler?.post {
+            setLocked(null)
+            tracker.reset()
+        }
     }
 
     private fun thinkLabel(): String {
@@ -620,11 +829,27 @@ class OverlayService : Service() {
     }
 
     private fun step() {
+        if (selecting) return
         setupCapture()
         val bmp = grabBitmap()
         scanCount++
         try {
-            if (bmp != null && (locked == null || scanCount % 10 == 0)) {
+            val man = manualRect
+            if (man != null) {
+                val old0 = locked
+                if (old0 == null || old0.x != man.x || old0.y != man.y || old0.size != man.size) {
+                    setLocked(man)
+                    tracker.onGeometryChange()
+                    lastSamples = null
+                    if (!everLocked) {
+                        everLocked = true
+                        tracker.whiteBottom = userIsWhite
+                        tracker.userColor = if (userIsWhite) 1 else -1
+                        tracker.reset()
+                    }
+                    main.post { statusText?.text = "Область задана ✓" }
+                }
+            } else if (bmp != null && (locked == null || scanCount % 10 == 0)) {
                 val found = BoardDetector.detect(bmp)
                 if (found == null) {
                     if (locked != null) {
@@ -778,6 +1003,10 @@ class OverlayService : Service() {
         scanThread?.quitSafely()
         try {
             scanThread?.join(700)
+        } catch (e: Exception) {
+        }
+        try {
+            selectView?.let { wm.removeView(it) }
         } catch (e: Exception) {
         }
         try {
