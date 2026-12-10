@@ -44,8 +44,8 @@ android {
         applicationId = "com.chessoverlay.helper"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.4"
+        versionCode = 5
+        versionName = "0.5"
 
         ndk {
             abiFilters.add("arm64-v8a")
